@@ -1,72 +1,68 @@
-//! A community-maintained NSH platform: Native Shell apps in WeChat mini
-//! programs. It is also the worked example of NSH's platform extension
-//! points (NSH's `docs/dev/platforms.md`): a backend built only on NSH's
-//! public engine API, outside NSH's repository.
+//! NSH 0.12.0 platform backend for WeChat Mini Programs (`--target miniprogram`).
 //!
-//! How it fits together:
+//! Supports both Rust-root apps (`App::Rust`) and TSX apps (`App::Js` via
+//! NSH's host-JS bridge `nsh_engine::browser`, feature `browser`).
 //!
-//! - The engine ([`nsh_engine::LocalEngine`]: the core, layout, the
-//!   reactive graph and the app's Rust components) runs in WebAssembly in
-//!   the Mini Program's logic layer, driven by its timers ([`Runtime`]).
-//! - Each commit's [`nsh_core::MountBatch`] becomes JSON operations
-//!   ([`encode`]) that the runtime `runtime/nsh-mp.js` applies to a tree of
-//!   plain objects and hands to the render layer with `setData`; a
-//!   recursive component (`runtime/components/nsh-node`) draws each node at
-//!   the frame the engine laid out.
-//! - Text is measured with the host's fonts and broken into lines here
-//!   ([`text`]); the render layer draws the lines where they were placed.
-//! - Taps come back as `onPress` / `onPressIn` / `onPressOut` events, and
-//!   scroll views report their offsets, through [`EngineControl`].
-//!
-//! The platform names itself `"miniprogram"` (`platform.name`,
-//! [`Environment::platform`]) and reports the OS of the device WeChat
-//! runs on in `platform.os` (iOS, Android, or a desktop OS in WeChat for
-//! PC), a phone ([`Idiom::Phone`]).
-//!
-//! A runner crate (the CLI writes it) starts an app with [`app!`] and links
-//! this crate for `wasm32-unknown-unknown`, where [`ffi`] exports the
-//! functions `nsh-mp.js` calls.
+//! - `LocalEngine` runs layout, reactivity, and component state in WebAssembly
+//!   inside the Mini Program's logic layer.
+//! - Each committed `MountBatch` is encoded into compact JSON operations
+//!   (`encode`), applied by `runtime/nsh/tree.js` into minimal `setData` paths.
+//! - Text is measured via the logic layer's `OffscreenCanvas.measureText` and
+//!   broken into lines on the Rust side (`text`).
+//! - The platform reports `platform.name == "miniprogram"` and `platform.os`
+//!   as the underlying device OS (`ios`, `android`, `macos`, `windows`, `linux`).
 
 mod anim;
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+pub mod browser;
 pub mod canvas;
 mod effects;
 pub mod encode;
 #[cfg(target_arch = "wasm32")]
 pub mod ffi;
+pub mod host_backends;
 pub mod text;
 
 use std::sync::{Arc, Mutex};
 
-use nsh_core::MountBatch;
 use nsh_core::{
-    EventKind, EventPayload, Points, Size,
+    EventKind, EventPayload, MountBatch, Points, Size,
     element::{Registry, Root},
-    geometry::point,
-    platform::{ColorScheme, Idiom, Os},
+    geometry::{Edges, point},
+    platform::{ColorScheme, Idiom, Lifecycle, Locale, Os},
 };
 use nsh_engine::{App, EngineConfig, EngineControl, Environment, LocalEngine, MountSink};
 use serde_json::Value;
 
+use crate::host_backends::HostBackends;
 use crate::text::{Measure, MiniProgramTextEngine};
 
-/// The name this platform reports in `platform.name` and is selected with
-/// (`nsh run --target miniprogram`).
+/// Platform identifier reported in `platform.name` and selected via
+/// `nsh package|run --target miniprogram`.
 pub const PLATFORM_NAME: &str = "miniprogram";
 
-/// What the Mini Program reports about the device at start
-/// (`wx.getWindowInfo()`, `wx.getAppBaseInfo()`).
+/// Device metrics and runtime environment reported by WeChat APIs
+/// (`wx.getWindowInfo()`, `wx.getAppBaseInfo()`, `wx.getDeviceInfo()`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Device {
-    /// The page's size in px (points).
+    /// Viewport width in logical pixels (points).
     pub width: f32,
-    /// The page's height.
+    /// Viewport height in logical pixels (points).
     pub height: f32,
-    /// Device pixels per px.
+    /// Device pixels per logical pixel.
     pub pixel_ratio: f32,
-    /// The system shows dark mode.
+    /// Whether WeChat dark mode is active.
     pub dark: bool,
-    /// The OS WeChat runs on (`wx.getDeviceInfo().platform`).
+    /// Host operating system WeChat runs on.
     pub os: Os,
+    /// Safe-area insets `[top, right, bottom, left]` in points.
+    pub safe_area: [f32; 4],
+    /// Current software keyboard height in points.
+    pub keyboard_height: f32,
+    /// Active BCP 47 locale tag.
+    pub locale: Locale,
+    /// Application foreground/background lifecycle state.
+    pub lifecycle: Lifecycle,
 }
 
 impl Default for Device {
@@ -77,42 +73,61 @@ impl Default for Device {
             pixel_ratio: 2.0,
             dark: false,
             os: Os::Ios,
+            safe_area: [0.0; 4],
+            keyboard_height: 0.0,
+            locale: Locale::EN_US,
+            lifecycle: Lifecycle::Active,
         }
     }
 }
 
 impl Device {
-    /// The environment the engine runs the app in.
+    /// Builds the NSH `Environment` corresponding to this Mini Program device.
     pub fn environment(&self) -> Environment {
-        Environment {
+        let mut env = Environment {
             window: Size::new(Points(self.width), Points(self.height)),
-            color_scheme: match self.dark {
-                true => ColorScheme::Dark,
-                false => ColorScheme::Light,
+            safe_area: Edges {
+                top: Points(self.safe_area[0]),
+                right: Points(self.safe_area[1]),
+                bottom: Points(self.safe_area[2]),
+                left: Points(self.safe_area[3]),
+            },
+            keyboard_height: Points(self.keyboard_height),
+            color_scheme: if self.dark {
+                ColorScheme::Dark
+            } else {
+                ColorScheme::Light
             },
             pixel_ratio: self.pixel_ratio,
+            locale: self.locale,
+            lifecycle: self.lifecycle,
             os: self.os,
             platform: Some(PLATFORM_NAME),
             idiom: Idiom::Phone,
+            tab_bar: false,
+            clipboard_images: Some(false),
+            scheme_links: Some(false),
+            audio: cfg!(feature = "browser"),
+            web_input: false,
+            web_evaluate: false,
+            web_views: false,
+            shaders: false,
             ..Environment::default()
-        }
+        };
+        env.locale_settings.languages = nsh_core::platform::Languages::one(self.locale);
+        env
     }
 }
 
-/// What the engine hands the Mini Program between two pumps.
+/// Pending outputs accumulated between engine pumps.
 #[derive(Default)]
 struct Outbox {
-    /// Each commit's operations ([`encode::batch`]), in order.
     batches: Vec<Value>,
-    /// The engine asked for a display frame.
     frame: bool,
-    /// Errors of the app, as text.
     errors: Vec<String>,
-    /// The native animation graph, which the batches drive.
     anim: anim::Anim,
 }
 
-/// The engine's [`MountSink`]: encodes each commit into the outbox.
 struct Sink(Arc<Mutex<Outbox>>);
 
 impl MountSink for Sink {
@@ -125,7 +140,6 @@ impl MountSink for Sink {
             }
         }
         let mut ops = encode::batch(&batch);
-        // Bound properties follow the styles just set.
         let animated = outbox.anim.outputs();
         if let Some(list) = ops.as_array_mut() {
             list.extend(animated);
@@ -146,7 +160,6 @@ impl MountSink for Sink {
     }
 }
 
-/// Items the animation graph takes ([`anim::Anim`]).
 fn animation(item: &nsh_core::MountItem) -> bool {
     use nsh_core::MountItem as M;
     matches!(
@@ -155,8 +168,6 @@ fn animation(item: &nsh_core::MountItem) -> bool {
     )
 }
 
-/// Logs each kind of mount item this platform does not show yet, once:
-/// what an app uses that the Mini Program leaves out.
 fn skipped(item: &nsh_core::MountItem) {
     use std::{collections::HashSet, sync::OnceLock};
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -171,45 +182,71 @@ fn skipped(item: &nsh_core::MountItem) {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if seen.insert(kind.clone()) {
-        log::info!("not shown on this platform yet: MountItem::{kind}");
+        log::info!("not shown on miniprogram yet: MountItem::{kind}");
     }
 }
 
-/// What a pump leaves for the Mini Program to do.
+/// Output produced by one engine pump.
 #[derive(Debug, Default, PartialEq)]
 pub struct Pumped {
-    /// The operations of the commits it made, one array per commit.
+    /// Encoded commit batches, one JSON array per commit.
     pub batches: Vec<Value>,
-    /// Call [`Runtime::frame`] at the next display frame.
+    /// Whether the host should call `frame` on the next display tick.
     pub frame: bool,
-    /// Pump again in this many milliseconds (`None`: only on input).
+    /// Milliseconds until the next timer deadline (`None`: idle until input).
     pub next: Option<f64>,
-    /// Errors of the app to show.
+    /// Runtime error messages to surface to the host.
     pub errors: Vec<String>,
 }
 
-/// One running app: the engine, its input and what it committed.
+/// Running NSH application instance inside WeChat Mini Program.
 pub struct Runtime<M: Measure + 'static> {
     engine: LocalEngine<MiniProgramTextEngine<M>>,
     control: EngineControl,
     outbox: Arc<Mutex<Outbox>>,
+    device: Device,
 }
 
 impl<M: Measure + 'static> Runtime<M> {
-    /// Starts `root` with `ui_sets` (`nsh/base` and the app's) on `device`,
-    /// measuring text with `measure`; `None` if the app could not start
-    /// (the reason is in the log).
+    /// Starts a Rust-root app with `ui_sets` on `device`.
     pub fn start(root: Root, ui_sets: Vec<Registry>, device: Device, measure: M) -> Option<Self> {
+        Self::start_app(
+            App::Rust(root),
+            ui_sets,
+            device,
+            measure,
+            HostBackends::default(),
+        )
+    }
+
+    /// Starts a TSX app (`App::Js`) backed by `nsh_engine::browser::register`.
+    #[cfg(feature = "browser")]
+    pub fn start_js(
+        bundle: nsh_engine::Bundle,
+        ui_sets: Vec<Registry>,
+        device: Device,
+        measure: M,
+        backends: HostBackends,
+    ) -> Option<Self> {
+        Self::start_app(App::Js(bundle), ui_sets, device, measure, backends)
+    }
+
+    fn start_app(
+        app: App,
+        ui_sets: Vec<Registry>,
+        device: Device,
+        measure: M,
+        backends: HostBackends,
+    ) -> Option<Self> {
         let outbox = Arc::new(Mutex::new(Outbox::default()));
-        let config = EngineConfig {
+        let mut config = EngineConfig {
             viewport: Size::new(Points(device.width), Points(device.height)),
             environment: device.environment(),
-            // NSH draws no header: the Mini Program's navigation bar is the
-            // system's, and a page's `header` slot sits at its top.
             header_heights: nsh_core::NO_NATIVE_HEADER,
             ui_sets,
-            ..EngineConfig::new(App::Rust(root))
+            ..EngineConfig::new(app)
         };
+        backends.apply(&mut config);
         let engine = LocalEngine::start(
             config,
             MiniProgramTextEngine::new(measure),
@@ -220,10 +257,11 @@ impl<M: Measure + 'static> Runtime<M> {
             engine,
             control,
             outbox,
+            device,
         })
     }
 
-    /// Runs what is due and returns what the commits made.
+    /// Runs pending work and returns accumulated render operations and deadlines.
     pub fn pump(&mut self) -> Pumped {
         let deadline = self.engine.pump();
         let mut outbox = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -244,7 +282,7 @@ impl<M: Measure + 'static> Runtime<M> {
         }
     }
 
-    /// A display frame (asked for with [`Pumped::frame`]).
+    /// Advances animations and delivers a frame tick.
     pub fn frame(&mut self) -> Pumped {
         {
             let mut outbox = self.outbox.lock().unwrap_or_else(|e| e.into_inner());
@@ -260,8 +298,7 @@ impl<M: Measure + 'static> Runtime<M> {
         self.pump()
     }
 
-    /// The user's finger on view `id`: `kind` is `onPress`, `onPressIn`,
-    /// `onPressOut` or `onLongPress` ([`EventKind::from_prop`]).
+    /// Dispatches a stateless view event (`onPress`, `onPressIn`, `onPressOut`, `onLongPress`, etc.).
     pub fn event(&mut self, id: u32, kind: &str) -> Pumped {
         if let Some(kind) = EventKind::from_prop(kind) {
             self.control.dispatch_event(id, kind, EventPayload::None);
@@ -271,8 +308,7 @@ impl<M: Measure + 'static> Runtime<M> {
         self.pump()
     }
 
-    /// Input `id` reported `kind` (`onChangeText`, `onSubmitEditing`) with
-    /// its whole `text`, after its `count`th edit by the user.
+    /// Dispatches a text input event (`onChangeText`, `onSubmitEditing`).
     pub fn text(&mut self, id: u32, kind: &str, text: String, count: u32) -> Pumped {
         match EventKind::from_prop(kind) {
             Some(kind) => self
@@ -283,15 +319,13 @@ impl<M: Measure + 'static> Runtime<M> {
         self.pump()
     }
 
-    /// The interaction states of view `id` the core tracks
-    /// ([`nsh_core::MountItem::TrackStates`], `nsh_core::tailwind::state`
-    /// bits): pressed, focused.
+    /// Updates tracked interaction state bitmask (`pressed`, `focused`).
     pub fn states(&mut self, id: u32, states: u16) -> Pumped {
         self.control.set_states(id, states);
         self.pump()
     }
 
-    /// Scroll view `id` is at `(x, y)`.
+    /// Reports a scroll view offset change.
     pub fn scroll(&mut self, id: u32, x: f32, y: f32) -> Pumped {
         let offset = point(Points(x), Points(y));
         {
@@ -307,31 +341,79 @@ impl<M: Measure + 'static> Runtime<M> {
         self.pump()
     }
 
-    /// The page changed size or appearance.
-    pub fn set_device(&mut self, device: Device) -> Pumped {
+    /// Updates viewport dimensions, appearance, and host OS.
+    pub fn set_device(
+        &mut self,
+        width: f32,
+        height: f32,
+        pixel_ratio: f32,
+        dark: bool,
+        os: Os,
+    ) -> Pumped {
+        self.device.width = width;
+        self.device.height = height;
+        self.device.pixel_ratio = pixel_ratio;
+        self.device.dark = dark;
+        self.device.os = os;
         self.control
-            .resize(Size::new(Points(device.width), Points(device.height)));
-        self.control.set_environment(device.environment());
+            .resize(Size::new(Points(width), Points(height)));
+        self.control.set_environment(self.device.environment());
+        self.pump()
+    }
+
+    /// Updates safe-area insets `[top, right, bottom, left]` in points.
+    pub fn set_safe_area(&mut self, top: f32, right: f32, bottom: f32, left: f32) -> Pumped {
+        self.device.safe_area = [top, right, bottom, left];
+        self.control.set_environment(self.device.environment());
+        self.pump()
+    }
+
+    /// Updates software keyboard height in points.
+    pub fn set_keyboard_height(&mut self, height: f32) -> Pumped {
+        self.device.keyboard_height = height.max(0.0);
+        self.control.set_environment(self.device.environment());
+        self.pump()
+    }
+
+    /// Updates application lifecycle state (`Active`, `Inactive`, `Background`).
+    pub fn set_lifecycle(&mut self, lifecycle: Lifecycle) -> Pumped {
+        self.device.lifecycle = lifecycle;
+        self.control.set_environment(self.device.environment());
+        self.pump()
+    }
+
+    /// Updates host locale from a BCP 47 tag (e.g. `"zh-CN"`, `"en-US"`).
+    pub fn set_locale(&mut self, tag: &str) -> Pumped {
+        if let Some(locale) = Locale::parse(tag) {
+            self.device.locale = locale;
+            self.control.set_environment(self.device.environment());
+        }
         self.pump()
     }
 }
 
-/// Makes the runner a Mini Program's runtime of a Rust app: `$sets` are
-/// its UI sets (`nsh/base` and the app's, a `Vec<Registry>`) and `$root`
-/// its root (a [`Root`]), as NSH's generated crate `nsh_rust_app` gives
-/// them:
-///
-/// ```ignore
-/// nsh_platform_miniprogram::app!(nsh_rust_app::ui_sets(), nsh_rust_app::root());
-/// ```
+/// Registers a Rust-root NSH app inside the Mini Program WASM runner.
 #[macro_export]
 macro_rules! app {
     ($sets:expr, $root:expr) => {
-        /// Registers the app (`nsh-mp.js` calls it before starting).
         #[cfg(target_arch = "wasm32")]
         #[unsafe(no_mangle)]
         pub extern "C" fn nsh_mp_init() {
             $crate::ffi::set_app(|| ($sets, $root));
+        }
+    };
+}
+
+/// Registers a TSX NSH app (`feature = "browser"`) inside the Mini Program
+/// WASM runner, anchoring both `nsh_mp_*` and `nsh_browser_*` exports.
+#[cfg(feature = "browser")]
+#[macro_export]
+macro_rules! tsx_app {
+    () => {
+        #[cfg(target_arch = "wasm32")]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn nsh_mp_init() {
+            $crate::ffi::init_tsx();
         }
     };
 }
@@ -353,7 +435,6 @@ mod tests {
             .child(text(move || format!("Count {}", count.get())))
     }
 
-    /// The text ops' runs, in order.
     fn texts(pumped: &Pumped) -> Vec<String> {
         pumped
             .batches
@@ -387,7 +468,6 @@ mod tests {
             .iter()
             .flat_map(|b| b.as_array().unwrap().clone())
             .collect();
-        // The button reports presses, and has its background.
         let button = ops
             .iter()
             .find(|op| op[0] == "e" && op[2].as_u64().unwrap() & 1 == 1)
@@ -401,17 +481,28 @@ mod tests {
     }
 
     #[test]
-    fn the_platform_reports_its_own_name() {
-        let environment = Device::default().environment();
-        assert_eq!(environment.platform_name(), "miniprogram");
-        assert_eq!(environment.os, Os::Ios);
-        assert!(!environment.desktop());
-        let android = Device {
+    fn device_environment_sets_platform_and_capabilities() {
+        let device = Device {
             os: Os::Android,
+            safe_area: [44.0, 0.0, 34.0, 0.0],
+            keyboard_height: 280.0,
+            locale: Locale::parse("zh_CN").unwrap(),
+            lifecycle: Lifecycle::Background,
             ..Device::default()
-        }
-        .environment();
-        assert_eq!(android.os.name(), "android");
-        assert_eq!(android.platform_name(), "miniprogram");
+        };
+        let env = device.environment();
+        assert_eq!(env.platform_name(), "miniprogram");
+        assert_eq!(env.os, Os::Android);
+        assert!(!env.desktop());
+        assert!(!env.tab_bar);
+        assert_eq!(env.clipboard_images, Some(false));
+        assert_eq!(env.scheme_links, Some(false));
+        assert!(!env.web_views);
+        assert!(!env.shaders);
+        assert_eq!(env.safe_area.top.0, 44.0);
+        assert_eq!(env.safe_area.bottom.0, 34.0);
+        assert_eq!(env.keyboard_height.0, 280.0);
+        assert_eq!(env.locale.as_str(), "zh-CN");
+        assert_eq!(env.lifecycle, Lifecycle::Background);
     }
 }

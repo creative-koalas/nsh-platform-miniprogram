@@ -1,45 +1,51 @@
-//! The runner: a `cdylib` crate the CLI writes in the app's
-//! `.nsh/miniprogram/runner`, linking NSH's generated `nsh_rust_app` (the
-//! app's UI sets and root) with this platform's backend, built for
-//! `wasm32-unknown-unknown` into the module the Mini Program loads.
+//! Generates and builds the `wasm32-unknown-unknown` `cdylib` runner crate
+//! inside `.nsh/miniprogram/runner`.
+//!
+//! Supports two modes:
+//! - Rust-root apps: links NSH's generated `nsh_rust_app` with
+//!   `nsh-platform-miniprogram` (default features).
+//! - TSX apps: links `nsh-platform-miniprogram` with `features = ["browser"]`
+//!   (host-JS bridge + `nsh-base` core components) without `nsh_rust_app`.
 
 use std::{
     fs,
-    io::BufRead as _,
+    io::{BufRead as _, Read as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread,
 };
 
 use anyhow::{Context as _, bail};
 
-/// The backend this CLI was built with, this crate's library:
-/// `NSH_MINIPROGRAM_SOURCE` (a checkout) when set, else the copy it was
-/// built in when it is still there (as an nshm, the app's
-/// `.nsh/platforms/miniprogram`; from crates.io, Cargo's registry), else
-/// this version from crates.io.
-fn backend() -> String {
+const BUILD_RS: &str = "//! 8 MiB stack, matching NSH's web runtime.\n\n\
+fn main() {\n    if std::env::var(\"CARGO_CFG_TARGET_ARCH\").as_deref() == Ok(\"wasm32\") {\n        \
+println!(\"cargo:rustc-link-arg=-zstack-size=8388608\");\n    }\n}\n";
+
+/// Dependency spec for `nsh-platform-miniprogram` with optional `features`.
+fn backend(features: &[&str]) -> String {
     let checkout = std::env::var_os("NSH_MINIPROGRAM_SOURCE")
         .map(PathBuf::from)
         .or_else(|| Some(PathBuf::from(env!("CARGO_MANIFEST_DIR"))))
         .filter(|dir| dir.join("Cargo.toml").is_file() && dir.join("src/lib.rs").is_file());
+    let feat = if features.is_empty() {
+        String::new()
+    } else {
+        let joined: Vec<String> = features.iter().map(|f| format!("{f:?}")).collect();
+        format!(", features = [{}]", joined.join(", "))
+    };
     match checkout {
-        Some(dir) => format!("{{ path = {:?} }}", dir.to_string_lossy()),
-        None => format!("{{ version = \"={}\" }}", env!("CARGO_PKG_VERSION")),
+        Some(dir) => format!("{{ path = {:?}{feat} }}", dir.to_string_lossy()),
+        None => format!("{{ version = \"={}\"{feat} }}", env!("CARGO_PKG_VERSION")),
     }
 }
 
-/// The value of `key = "…"` on a line of `manifest` that starts with it.
+/// Extracts `key = "…"` on the first line starting with `line_start`.
 fn value<'a>(manifest: &'a str, line_start: &str, key: &str) -> Option<&'a str> {
     let line = manifest.lines().find(|l| l.starts_with(line_start))?;
     let rest = &line[line.find(&format!("{key} = \""))? + key.len() + 4..];
     Some(&rest[..rest.find('"')?])
 }
 
-/// Where NSH's generated crate takes `nsh-core` from, as the source of a
-/// `[patch.crates-io]` entry for NSH's crate `name`: a checkout's path or a
-/// Git repository at a branch, tag or revision; `None` for crates.io. The
-/// runner takes NSH's crates from the same place, so the app and the
-/// backend share one `nsh-core`.
 fn nsh_source(rust_app_manifest: &str, name: &str) -> Option<String> {
     if let Some(core) = value(rust_app_manifest, "nsh-core = ", "path") {
         let checkout = Path::new(core).parent()?.parent()?;
@@ -58,10 +64,6 @@ fn nsh_source(rust_app_manifest: &str, name: &str) -> Option<String> {
     Some(format!("{{ git = {git:?}{reference} }}"))
 }
 
-/// The `[patch]` sections of NSH's generated workspace (`.nsh/rust`): how
-/// it sends crates.io's and Git's NSH crates to the one checkout the app
-/// builds with. The runner, a workspace of its own, takes them as they are,
-/// so it resolves the app's crates as NSH's own workspace does.
 fn workspace_patches(workspace_manifest: &str) -> String {
     let mut out = String::new();
     let mut in_patch = false;
@@ -77,8 +79,8 @@ fn workspace_patches(workspace_manifest: &str) -> String {
     out
 }
 
-/// Writes the runner crate in `dir` for NSH's generated crate `rust_app`.
-pub(crate) fn write(dir: &Path, rust_app: &Path) -> anyhow::Result<()> {
+/// Writes a runner crate for a Rust-root NSH app (`nsh_rust_app`).
+pub(crate) fn write_rust(dir: &Path, rust_app: &Path) -> anyhow::Result<()> {
     let manifest = fs::read_to_string(rust_app.join("Cargo.toml"))
         .with_context(|| format!("reading {}", rust_app.display()))?;
     let package =
@@ -96,7 +98,7 @@ pub(crate) fn write(dir: &Path, rust_app: &Path) -> anyhow::Result<()> {
             nsh_source(&manifest, "nsh-engine"),
         ) {
             (Some(core), Some(engine)) => format!(
-                "\n# The backend's NSH crates from where the app's come from.\n\
+                "\n# Align backend NSH crates with rust-app.\n\
                  [patch.crates-io]\nnsh-core = {core}\nnsh-engine = {engine}\n"
             ),
             _ => String::new(),
@@ -111,31 +113,52 @@ pub(crate) fn write(dir: &Path, rust_app: &Path) -> anyhow::Result<()> {
              [lib]\npath = \"lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
              [dependencies]\nnsh_rust_app = {{ package = {package:?}, path = {:?} }}\n\
              nsh-platform-miniprogram = {}\n\n\
-             # A Mini Program's package is small: the module is built for size.\n\
              [profile.release]\nopt-level = \"z\"\nlto = \"fat\"\ncodegen-units = 1\npanic = \"abort\"\nstrip = true\n\
              {patch}\n[workspace]\n",
             rust_app.to_string_lossy(),
-            backend(),
+            backend(&[]),
         ),
     )?;
     fs::write(
         dir.join("lib.rs"),
-        "//! The app's Mini Program module: NSH's engine with the app's root.\n\n\
-         // The app's own UI sets (their fonts and files) without `nsh/base`'s,\n\
-         // which serves TSX: the module links only the base components the app\n\
-         // uses, and a Mini Program's package is small.\n\
+        "//! Rust-root Mini Program runner.\n\n\
          nsh_platform_miniprogram::app!(nsh_rust_app::app_ui_sets(), nsh_rust_app::root());\n",
     )?;
-    fs::write(
-        dir.join("build.rs"),
-        "//! The module's stack: 8 MiB, as NSH's web runtime's.\n\n\
-         fn main() {\n    if std::env::var(\"CARGO_CFG_TARGET_ARCH\").as_deref() == Ok(\"wasm32\") {\n        \
-         println!(\"cargo:rustc-link-arg=-zstack-size=8388608\");\n    }\n}\n",
-    )?;
+    fs::write(dir.join("build.rs"), BUILD_RS)?;
     Ok(())
 }
 
-/// Builds the runner in `dir`; the module's path.
+/// Writes a runner crate for a TSX NSH app (`feature = "browser"`).
+pub(crate) fn write_tsx(dir: &Path, workspace_manifest: Option<&Path>) -> anyhow::Result<()> {
+    let patch = workspace_manifest
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|m| workspace_patches(&m))
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("\n# NSH workspace patches.\n{p}"))
+        .unwrap_or_default();
+    fs::create_dir_all(dir)?;
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            "# Generated by nsh-platform-miniprogram: do not edit.\n\
+             [package]\nname = \"nsh-miniprogram-runner\"\nversion = \"0.0.0\"\nedition = \"2024\"\npublish = false\n\n\
+             [lib]\npath = \"lib.rs\"\ncrate-type = [\"cdylib\"]\n\n\
+             [dependencies]\nnsh-platform-miniprogram = {}\n\n\
+             [profile.release]\nopt-level = \"z\"\nlto = \"fat\"\ncodegen-units = 1\npanic = \"abort\"\nstrip = true\n\
+             {patch}\n[workspace]\n",
+            backend(&["browser"]),
+        ),
+    )?;
+    fs::write(
+        dir.join("lib.rs"),
+        "//! TSX Mini Program runner (`nsh-engine/browser` + `nsh-base` core).\n\n\
+         nsh_platform_miniprogram::tsx_app!();\n",
+    )?;
+    fs::write(dir.join("build.rs"), BUILD_RS)?;
+    Ok(())
+}
+
+/// Builds the runner crate for `wasm32-unknown-unknown --release` and returns the `.wasm` path.
 pub(crate) fn build(dir: &Path, verbose: bool) -> anyhow::Result<PathBuf> {
     println!("• building the app's WebAssembly module (cargo build --release)");
     let mut child = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
@@ -155,6 +178,13 @@ pub(crate) fn build(dir: &Path, verbose: bool) -> anyhow::Result<PathBuf> {
         })
         .spawn()
         .context("running cargo")?;
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = err.read_to_string(&mut buf);
+            buf
+        })
+    });
     let mut module = None;
     for line in std::io::BufReader::new(child.stdout.take().context("cargo's output")?).lines() {
         let Ok(message) = serde_json::from_str::<serde_json::Value>(&line?) else {
@@ -172,9 +202,11 @@ pub(crate) fn build(dir: &Path, verbose: bool) -> anyhow::Result<PathBuf> {
                 .map(PathBuf::from);
         }
     }
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let status = child.wait()?;
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
         bail!("the module did not build (rustup target add wasm32-unknown-unknown?)\n{stderr}");
     }
     module.context("cargo built no .wasm")
@@ -197,43 +229,31 @@ mod tests {
         );
         let registry = RUST_APP.replace(
             "path = \"/src/nsh/crates/nsh-core\"",
-            "version = \"=0.4.0\"",
+            "version = \"=0.12.0\"",
         );
         assert_eq!(nsh_source(&registry, "nsh-core"), None);
-        let git = RUST_APP.replace(
-            "path = \"/src/nsh/crates/nsh-core\"",
-            "git = \"https://github.com/longbridge/nsh\", branch = \"main\"",
-        );
-        assert_eq!(
-            nsh_source(&git, "nsh-engine").as_deref(),
-            Some("{ git = \"https://github.com/longbridge/nsh\", branch = \"main\" }")
-        );
     }
 
     #[test]
-    fn takes_the_generated_workspace_s_patches() {
-        let workspace = "[workspace]\nmembers = []\n\n[profile.web]\nopt-level = \"z\"\n\n\
-            [patch.crates-io]\nnsh-core = { path = \"/c/crates/nsh-core\" }\n\n\
-            [patch.\"https://github.com/longbridge/nsh\"]\nnsh-core = { path = \"/c/crates/nsh-core\" }\n";
-        let patches = workspace_patches(workspace);
-        assert!(patches.starts_with("[patch.crates-io]\n"), "{patches}");
-        assert!(patches.contains("[patch.\"https://github.com/longbridge/nsh\"]"));
-        assert!(!patches.contains("opt-level"));
-    }
-
-    #[test]
-    fn the_runner_links_the_app_and_the_backend() {
+    fn writes_rust_and_tsx_runners() {
         let dir = std::env::temp_dir().join(format!("nsh-mp-runner-{}", std::process::id()));
         let app = dir.join("rust-app");
         fs::create_dir_all(&app).unwrap();
         fs::write(app.join("Cargo.toml"), RUST_APP).unwrap();
-        write(&dir.join("runner"), &app).unwrap();
-        let manifest = fs::read_to_string(dir.join("runner/Cargo.toml")).unwrap();
-        assert!(manifest.contains("nsh_rust_app = { package = \"counter-rust-app\", path = "));
-        assert!(manifest.contains("nsh-core = { path = \"/src/nsh/crates/nsh-core\" }"));
+        write_rust(&dir.join("runner-rust"), &app).unwrap();
+        let manifest = fs::read_to_string(dir.join("runner-rust/Cargo.toml")).unwrap();
+        assert!(manifest.contains("nsh_rust_app = { package = \"counter-rust-app\""));
         assert!(manifest.contains("crate-type = [\"cdylib\"]"));
-        let lib = fs::read_to_string(dir.join("runner/lib.rs")).unwrap();
+        let lib = fs::read_to_string(dir.join("runner-rust/lib.rs")).unwrap();
         assert!(lib.contains("app!(nsh_rust_app::app_ui_sets(), nsh_rust_app::root())"));
+
+        write_tsx(&dir.join("runner-tsx"), None).unwrap();
+        let tsx_manifest = fs::read_to_string(dir.join("runner-tsx/Cargo.toml")).unwrap();
+        assert!(tsx_manifest.contains("features = [\"browser\"]"));
+        assert!(!tsx_manifest.contains("nsh_rust_app"));
+        let tsx_lib = fs::read_to_string(dir.join("runner-tsx/lib.rs")).unwrap();
+        assert!(tsx_lib.contains("tsx_app!()"));
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }

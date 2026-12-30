@@ -1,29 +1,20 @@
-//! `nsh-platform-miniprogram`: the `miniprogram` target of the nsh command
-//! line. `nsh package --target miniprogram` (and `run`, `dev`, `test`)
-//! finds this program on `PATH` and runs it with the command and its
-//! arguments, `NSH` set to the nsh executable (NSH's external target
-//! protocol, its `docs/dev/platforms.md`).
+//! `nsh-platform-miniprogram`: external `--target miniprogram` CLI for NSH 0.12.0.
 //!
-//! `package` turns an NSH app into a WeChat Mini Program project:
-//!
-//! 1. `$NSH build <app>` describes the app's Rust crates and writes NSH's
-//!    generated workspace, whose crate `rust-app` (`nsh_rust_app`) has the
-//!    app's UI sets and root;
-//! 2. a runner crate in `.nsh/miniprogram/runner` links it with this
-//!    platform's backend ([`runner`]) and is built for
-//!    `wasm32-unknown-unknown`;
-//! 3. the module's imports are checked against what the runtime provides
-//!    ([`wasm::imports`]);
-//! 4. the runtime (`runtime/`, embedded here) and the module are written
-//!    out as a project WeChat DevTools opens ([`project`]).
+//! Supports both Rust-root apps (`nsh.json` `"root"`) and TSX apps (`nsh.json`
+//! `"entry"` or `App.tsx`, compiled via `nsh build --release --split`, rewritten
+//! into CommonJS by `cjs`, and linked against `nsh-platform-miniprogram`'s
+//! `browser` host-JS WASM runner).
 
+mod cjs;
 mod project;
 mod runner;
 mod wasm;
 
 use std::{
+    collections::BTreeMap,
     env,
     ffi::OsString,
+    fs,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
 };
@@ -31,10 +22,10 @@ use std::{
 use anyhow::{Context as _, bail};
 
 const USAGE: &str = "\
-nsh-platform-miniprogram: run Native Shell apps in WeChat Mini Programs
+nsh-platform-miniprogram: run Native Shell apps (Rust-root and TSX) in WeChat Mini Programs
 
 Usage (through nsh, which finds this program on PATH):
-  nsh package [APP] --target miniprogram [--out DIR] [--appid ID]
+  nsh package [APP] --target miniprogram [--out DIR] [--appid ID] [--allow-oversize]
   nsh run [APP] --target miniprogram [--appid ID]
 
 Commands:
@@ -43,19 +34,20 @@ Commands:
   test      Not on this platform: `nsh test` runs the app's tests headless
 
 Options:
-  -o, --out DIR    Where `package` writes the project
-      --appid ID   The Mini Program's AppID (default: a tourist AppID)
-  -v, --verbose    Show cargo's output
-  -h, --help       Show this help
-  -V, --version    Show the version";
+  -o, --out DIR        Where `package` writes the project
+      --appid ID       The Mini Program's AppID (default: nsh.json or touristappid)
+      --allow-oversize Warn instead of failing when a package exceeds WeChat's 2 MiB limit
+  -v, --verbose        Show cargo's output
+  -h, --help           Show this help
+  -V, --version        Show the version";
 
-/// What a command was asked to do.
 #[derive(Debug, Default, PartialEq)]
 struct Options {
     command: String,
     app: Option<PathBuf>,
     out: Option<PathBuf>,
     appid: Option<String>,
+    allow_oversize: bool,
     verbose: bool,
 }
 
@@ -70,7 +62,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<Options> {
             "-v" | "--verbose" => options.verbose = true,
             "-o" | "--out" => options.out = Some(value(&arg)?.into()),
             "--appid" => options.appid = Some(value(&arg)?),
-            // `nsh package`'s release flag: packages are release builds here.
+            "--allow-oversize" => options.allow_oversize = true,
             "--release" => {}
             flag if flag.starts_with('-') => {
                 bail!("{flag} is not an option of the miniprogram target\n\n{USAGE}")
@@ -106,7 +98,7 @@ fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
             };
             package(&app, &out, &options)?;
             println!("✓ wrote the Mini Program to {}", out.display());
-            println!("  open it in WeChat DevTools (微信开发者工具) to preview or upload it");
+            println!("  open it in WeChat DevTools to preview or upload it");
         }
         "run" | "dev" => {
             let app = app_dir(&options)?;
@@ -116,15 +108,13 @@ fn run(options: anyhow::Result<Options>) -> anyhow::Result<()> {
         }
         "test" => bail!(
             "the miniprogram target runs no tests itself: `nsh test` runs the app's tests \
-             headless, on NSH's engine, as this platform runs it"
+             headless, on NSH's engine"
         ),
         other => bail!("{other} is not a command of the miniprogram target\n\n{USAGE}"),
     }
     Ok(())
 }
 
-/// The app's directory: `APP` (a directory or its entry file) or the
-/// current one, with its `nsh.json`.
 fn app_dir(options: &Options) -> anyhow::Result<PathBuf> {
     let given = options.app.clone().unwrap_or_else(|| ".".into());
     let dir = match given.is_file() {
@@ -146,47 +136,177 @@ fn app_dir(options: &Options) -> anyhow::Result<PathBuf> {
         .with_context(|| format!("no {}", dir.display()))
 }
 
-/// The nsh executable that ran this one (`NSH`), or the one on `PATH`.
 fn nsh() -> OsString {
     env::var_os("NSH").unwrap_or_else(|| "nsh".into())
 }
 
 fn package(app: &Path, out: &Path, options: &Options) -> anyhow::Result<()> {
     let config = project::AppConfig::read(app)?;
-    // NSH writes its generated workspace, with the app's root (`rust-app`).
-    let status = Command::new(nsh())
-        .arg("build")
-        .arg(app)
-        .arg("--out")
-        .arg(app.join(".nsh/miniprogram/build"))
+    let build_out = app.join(".nsh/miniprogram/build");
+    if build_out.exists() {
+        fs::remove_dir_all(&build_out)
+            .with_context(|| format!("clearing {}", build_out.display()))?;
+    }
+    let mut cmd = Command::new(nsh());
+    cmd.arg("build").arg(app).arg("--out").arg(&build_out);
+    if !config.is_rust_root {
+        cmd.args(["--release", "--split"]);
+    }
+    let status = cmd
         .status()
         .context("running nsh (set NSH or put nsh on PATH)")?;
     if !status.success() {
         bail!("nsh build failed");
     }
-    let rust_app = app.join(".nsh/rust/rust-app");
-    if !rust_app.join("Cargo.toml").is_file() {
-        bail!(
-            "{} is not a Rust app: this platform runs apps whose root is a Rust component \
-             (nsh.json \"rust\" and \"root\") so far; see the README's \"Status\"",
-            app.display()
-        );
+
+    let runner_dir = app.join(".nsh/miniprogram/runner");
+    let assets = build_out.join("assets");
+    let assets_dir = assets.is_dir().then_some(assets.as_path());
+
+    if config.is_rust_root {
+        let rust_app = [
+            app.join(".nsh/rust-describe/rust-app"),
+            app.join(".nsh/rust/rust-app"),
+        ]
+        .into_iter()
+        .find(|dir| dir.join("Cargo.toml").is_file())
+        .with_context(|| {
+            format!(
+                "{} declares \"root\" but no generated rust-app crate was found under .nsh/rust-describe/rust-app or .nsh/rust/rust-app",
+                app.display()
+            )
+        })?;
+        runner::write_rust(&runner_dir, &rust_app)?;
+        let module = runner::build(&runner_dir, options.verbose)?;
+        let wasm_bytes = fs::read(&module)?;
+        wasm::check(&wasm::imports(&wasm_bytes)?)?;
+        project::write_rust(
+            out,
+            &config,
+            &module,
+            assets_dir,
+            options.appid.as_deref(),
+            options.allow_oversize,
+        )?;
+        return Ok(());
     }
-    let runner = app.join(".nsh/miniprogram/runner");
-    runner::write(&runner, &rust_app)?;
-    let module = runner::build(&runner, options.verbose)?;
-    wasm::check(&wasm::imports(&std::fs::read(&module)?)?)?;
-    let assets = app.join(".nsh/miniprogram/build/assets");
-    project::write(
+
+    // Compile any bare external specifiers that `nsh.json` explicitly maps via
+    // `resolve.alias` (for instance when a transitive TS nshm pulls in a Rust UI
+    // set that shadows `resolve.alias` during `nsh build`).
+    let extra_aliases = compile_shadowed_aliases(app, &build_out, &config)?;
+
+    // TSX mode: transform ESM bundle + split chunks to CJS, extract i18n, and
+    // build the host-JS (`feature = "browser"`) WebAssembly runner.
+    let bundle = cjs::transform_bundle_dir(&build_out, &extra_aliases)?;
+    let ws_manifest = [
+        app.join(".nsh/rust-describe/Cargo.toml"),
+        app.join(".nsh/rust/Cargo.toml"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+    runner::write_tsx(&runner_dir, ws_manifest.as_deref())?;
+    let module = runner::build(&runner_dir, options.verbose)?;
+    let wasm_bytes = fs::read(&module)?;
+    wasm::check(&wasm::imports(&wasm_bytes)?)?;
+    wasm::check_tsx_exports(&wasm::exports(&wasm_bytes)?)?;
+    let capabilities = fs::read_to_string(build_out.join("capabilities.json")).ok();
+    project::write_tsx(
         out,
         &config,
         &module,
-        assets.is_dir().then_some(assets.as_path()),
+        &bundle,
+        capabilities.as_deref(),
+        assets_dir,
         options.appid.as_deref(),
-    )
+        options.allow_oversize,
+    )?;
+    Ok(())
 }
 
-/// Opens the project in WeChat DevTools when its command line is there.
+/// Compiles local `resolve.alias` targets for bare external specifiers that
+/// survived `nsh build` (e.g. a third-party Rust nshm shadowed by a transitive
+/// dependency) using an isolated `nsh build --release` with no nshm dependencies.
+fn compile_shadowed_aliases(
+    app: &Path,
+    build_out: &Path,
+    config: &project::AppConfig,
+) -> anyhow::Result<BTreeMap<String, (String, String)>> {
+    let external = cjs::unknown_external_specifiers(build_out)?;
+    let mut compiled = BTreeMap::new();
+    let aliases_root = app.join(".nsh/miniprogram/aliases");
+    if aliases_root.exists() {
+        let _ = fs::remove_dir_all(&aliases_root);
+    }
+    for spec in external {
+        let Some(target_rel) = config.resolve_aliases.get(&spec) else {
+            continue;
+        };
+        let target_path = app.join(target_rel);
+        if !target_path.is_file() {
+            continue;
+        }
+        let target_abs = target_path
+            .canonicalize()
+            .with_context(|| format!("resolving alias `{spec}` -> {}", target_path.display()))?;
+        let filename = cjs::sanitize_alias_filename(&spec);
+        let work_dir = aliases_root.join(filename.trim_end_matches(".js"));
+        let out_dir = work_dir.join("out");
+        fs::create_dir_all(&work_dir)?;
+
+        let mut resolved_aliases = serde_json::Map::new();
+        for (k, v) in &config.resolve_aliases {
+            let p = app.join(v);
+            let abs = p.canonicalize().unwrap_or(p);
+            resolved_aliases.insert(
+                k.clone(),
+                serde_json::Value::String(abs.to_string_lossy().into_owned()),
+            );
+        }
+        let alias_manifest = serde_json::json!({
+            "name": "alias",
+            "id": format!("{}.alias.{}", config.id, filename.trim_end_matches(".js")),
+            "entry": "entry.ts",
+            "resolve": { "alias": resolved_aliases },
+        });
+        fs::write(
+            work_dir.join("nsh.json"),
+            serde_json::to_string_pretty(&alias_manifest)?,
+        )?;
+        fs::write(
+            work_dir.join("entry.ts"),
+            format!(
+                "export * from {};\n",
+                serde_json::to_string(&target_abs.to_string_lossy())?
+            ),
+        )?;
+
+        let status = Command::new(nsh())
+            .arg("build")
+            .arg(&work_dir)
+            .arg("--out")
+            .arg(&out_dir)
+            .arg("--release")
+            .status()
+            .with_context(|| format!("building shadowed alias `{spec}` via nsh build"))?;
+        if !status.success() {
+            bail!("nsh build failed while compiling aliased module `{spec}` ({target_rel})");
+        }
+        let built_src = fs::read_to_string(out_dir.join("bundle.js"))
+            .with_context(|| format!("reading compiled alias bundle for `{spec}`"))?;
+        let pkg_path = format!("nsh/aliases/{filename}");
+        let tx = cjs::transform_alias_module(&filename, &built_src, |dep| {
+            if let Some(facade) = cjs::builtin_facade_path(dep) {
+                Ok(cjs::relative_require(&pkg_path, facade))
+            } else {
+                bail!("aliased module `{spec}` imports unsupported specifier `{dep}`")
+            }
+        })?;
+        compiled.insert(spec, (filename, tx.code));
+    }
+    Ok(compiled)
+}
+
 fn open(project: &Path) -> anyhow::Result<()> {
     let cli = [
         "/Applications/wechatwebdevtools.app/Contents/MacOS/cli",
@@ -197,7 +317,7 @@ fn open(project: &Path) -> anyhow::Result<()> {
     .find(|p| p.is_file());
     let Some(cli) = cli else {
         println!("✓ wrote the Mini Program to {}", project.display());
-        println!("  open that directory in WeChat DevTools (微信开发者工具)");
+        println!("  open that directory in WeChat DevTools");
         return Ok(());
     };
     let status = Command::new(&cli)
@@ -207,7 +327,7 @@ fn open(project: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("running {}", cli.display()))?;
     if !status.success() {
         bail!(
-            "WeChat DevTools could not open {} (turn on its service port in Settings → Security)",
+            "WeChat DevTools could not open {} (turn on its service port in Settings -> Security)",
             project.display()
         );
     }
@@ -223,8 +343,11 @@ mod tests {
     }
 
     #[test]
-    fn nsh_s_arguments() {
-        let options = parse(args("-v package examples/counter --out dist --appid wx123")).unwrap();
+    fn parses_cli_arguments() {
+        let options = parse(args(
+            "-v package examples/counter --out dist --appid wx123 --allow-oversize",
+        ))
+        .unwrap();
         assert_eq!(
             options,
             Options {
@@ -232,6 +355,7 @@ mod tests {
                 app: Some("examples/counter".into()),
                 out: Some("dist".into()),
                 appid: Some("wx123".into()),
+                allow_oversize: true,
                 verbose: true,
             }
         );

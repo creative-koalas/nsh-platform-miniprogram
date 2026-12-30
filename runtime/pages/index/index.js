@@ -1,13 +1,12 @@
-// A page of the NSH app. The first shows NSH's root view, and starts the
-// app (`nsh/nsh-mp.js`), which keeps `root` up to date; each screen the
-// app pushes over a stack's first opens this page again with the screen's
-// id (`?screen=`), showing that screen, so the Mini Program's navigation
-// bar, back button and gestures go back from it. The top page also shows
-// the views over the app in the root (`ov`: popups, modals). Taps and
-// scrolls of the views come back as `nsh` events of the `nsh-node`
-// components.
+// A page of the NSH app. The first page starts the engine (`nsh/nsh-mp.js`)
+// and keeps `root` up to date; pushed stack screens open this page with
+// `?screen=<id>` so WeChat's native navigation bar and back gestures work.
+
+'use strict'
+
 const { start, running } = require('../../nsh/nsh-mp.js')
 
+/* global Page */
 Page({
   data: { root: { id: 1, c: [] }, ov: [], screen: false },
 

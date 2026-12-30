@@ -1,9 +1,5 @@
-//! Canvas drawings as JSON for the Mini Program's 2D canvas
-//! (`components/nsh-node`, `draw`): one array per operation, named after
-//! the 2D context's method or property, as NSH's web runtime draws them
-//! (`nsh-platform-web`'s `canvas.rs`, which this follows). An animated
-//! value is `["$", slot]`; this platform draws its first value (0) until
-//! it runs NSH's animations.
+//! Encodes NSH 2D canvas drawings as JSON replay instructions for
+//! `runtime/nsh/canvas.js`.
 
 use std::fmt::Write as _;
 
@@ -177,9 +173,9 @@ fn rule(r: FillRule) -> &'static str {
     }
 }
 
-fn font(f: &CanvasFont) -> String {
+pub(crate) fn font_css(f: &CanvasFont) -> String {
     let family = f.family.as_deref().map_or_else(
-        || "system-ui, sans-serif".to_owned(),
+        || "'PingFang SC','Helvetica Neue',Helvetica,Arial,sans-serif".to_owned(),
         |f| format!("\"{f}\""),
     );
     format!(
@@ -199,7 +195,7 @@ fn name(v: &impl PropEnum) -> &'static str {
     v.js_name()
 }
 
-/// The drawing as `[[op, ...args], ...]`.
+/// Encodes `drawing` as a JSON array of `[[op, ...args], ...]`.
 pub fn encode(drawing: &Drawing) -> String {
     let mut w = W(String::from("["));
     for op in &drawing.ops {
@@ -262,9 +258,7 @@ pub fn encode(drawing: &Drawing) -> String {
                 w.f(offset.x.0);
                 w.f(offset.y.0);
             }),
-            CanvasOp::Font(f) => w.op("=font", |w| w.str(&font(f))),
-            // Browsers' canvases draw no number forms (the shorthand only
-            // takes `small-caps`).
+            CanvasOp::Font(f) => w.op("=font", |w| w.str(&font_css(f))),
             CanvasOp::FontVariantNumeric(_) => {}
             CanvasOp::TextAlign(a) => w.op("=textAlign", |w| w.str(name(a))),
             CanvasOp::TextBaseline(b) => w.op("=textBaseline", |w| w.str(name(b))),

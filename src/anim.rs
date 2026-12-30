@@ -1,7 +1,4 @@
-//! NSH's native animation graph ([`Animator`]), run beside the engine: the
-//! Mini Program's frames tick it, scroll offsets feed it, and each bound
-//! view gets its animated properties as inline CSS (`["a", id, css]`),
-//! which the tree adds after the view's style.
+//! NSH's native animation graph (`Animator`) ticked on Mini Program frames.
 
 use std::{collections::HashMap, fmt::Write as _};
 
@@ -15,15 +12,10 @@ use serde_json::{Value, json};
 
 use crate::{effects, encode::color};
 
-/// The graph and what it last wrote.
 pub(crate) struct Anim {
     animator: Animator,
-    /// The clock's zero (the graph counts seconds).
     start: Instant,
-    /// Each view's static transform, whose animated entries the graph
-    /// replaces.
     statics: HashMap<u32, Transform>,
-    /// The CSS each bound view was last given.
     written: HashMap<u32, String>,
 }
 
@@ -39,7 +31,6 @@ impl Default for Anim {
 }
 
 impl Anim {
-    /// Looks at one item of a batch.
     pub(crate) fn apply(&mut self, item: &MountItem) {
         match item {
             MountItem::ViewStyle { id, style } => {
@@ -54,29 +45,23 @@ impl Anim {
         self.animator.apply(item);
     }
 
-    /// Advances running animations to now; true while one runs.
     pub(crate) fn tick(&mut self) -> bool {
         let now = self.start.elapsed().as_secs_f64();
         self.animator.tick(now)
     }
 
-    /// Whether an animation runs (the next frame is wanted).
     pub(crate) fn animating(&self) -> bool {
         self.animator.animating()
     }
 
-    /// Scroll view `id` is at `offset`: true if a value follows it.
     pub(crate) fn scrolled(&mut self, id: u32, offset: Point<Points>) -> bool {
         self.animator.scrolled(id, offset)
     }
 
-    /// Animations that finished since the last call.
     pub(crate) fn finished(&mut self) -> Vec<Finished> {
         std::mem::take(&mut self.animator.finished)
     }
 
-    /// The `["a", id, css]` operations of the views whose animated values
-    /// changed since the last call (`""` for views bound no more).
     pub(crate) fn outputs(&mut self) -> Vec<Value> {
         let mut now = HashMap::new();
         let statics = &self.statics;

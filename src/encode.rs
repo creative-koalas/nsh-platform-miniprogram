@@ -1,35 +1,17 @@
-//! The batches the engine commits, as the operations the Mini Program's
-//! runtime applies (`runtime/nsh-mp.js`): one JSON array per commit, each
-//! operation an array led by its code. Everything here is plain Rust over
-//! NSH's mount items, so it is tested on the host.
-//!
-//! | Op | Fields | Meaning |
-//! |---|---|---|
-//! | `c` | id, kind | create a view (`view`, `text`, `scroll`, `image`, `canvas`, `stack`, `screen`, `modal`) |
-//! | `i` | parent, child, before | insert `child` below sibling `before` (`null`: on top) |
-//! | `r` | id | detach a view, keeping it |
-//! | `d` | id | destroy a view |
-//! | `f` | id, x, y, width, height | the frame, in the parent (px) |
-//! | `s` | id, css | the view's decoration as inline CSS |
-//! | `t` | id, text | the lines of a text: `{ font, color, lineHeight, x, y, lines: [[text, x, y]] }` |
-//! | `e` | id, events | the events it reports ([`events`]: bits) |
-//! | `sc` | id, horizontal | a scroll view's axis |
-//! | `ss` | id, width, height | a scroll view's content size |
-//! | `im` | id, src, mode | an image's source (`null`: none) and WeChat `mode` |
-//! | `cv` | id, ops | what a canvas draws ([`crate::canvas`]) |
-//! | `scr` | id, config | a screen's `{ title, header, preventBack }`: each screen pushed over a stack's first is a page of the Mini Program |
-//!
-//! Items this platform does not show yet are left out (`MountItem`'s other
-//! kinds: the README's "Status").
+//! Encodes NSH `MountBatch` items into compact JSON operations applied by
+//! `runtime/nsh/tree.js` to the Mini Program view tree.
 
 use std::fmt::Write as _;
 
-use nsh_core::{BorderStyle, Color, EventKind, MountBatch, MountItem, ViewKind, ViewStyle};
+use nsh_core::{
+    BorderStyle, Color, EventKind, MountBatch, MountItem, NativeProps, ResizeMode, ViewKind,
+    ViewStyle,
+};
 use serde_json::{Value, json};
 
 use crate::text::Layout;
 
-/// The bits of op `e`.
+/// Event bitmask flags for op `"e"`.
 pub mod events {
     /// `onPress`.
     pub const PRESS: u32 = 1;
@@ -39,12 +21,12 @@ pub mod events {
     pub const LONG_PRESS: u32 = 4;
 }
 
-/// A batch's operations, `[]` when it has none for this platform.
+/// Encodes all supported items of `batch` into a JSON array.
 pub fn batch(batch: &MountBatch) -> Value {
     Value::Array(batch.items.iter().filter_map(item).collect())
 }
 
-/// One item's operation, if this platform shows it.
+/// Encodes a single `MountItem`, returning `None` if unsupported on Mini Program.
 pub fn item(item: &MountItem) -> Option<Value> {
     Some(match item {
         MountItem::Create { id, kind } => json!(["c", id, kind_name(*kind)]),
@@ -110,12 +92,33 @@ pub fn item(item: &MountItem) -> Option<Value> {
             ..
         } => {
             let mode = match resize_mode {
-                nsh_core::ResizeMode::Cover => "aspectFill",
-                nsh_core::ResizeMode::Contain | nsh_core::ResizeMode::ScaleDown => "aspectFit",
-                nsh_core::ResizeMode::Stretch => "scaleToFill",
-                nsh_core::ResizeMode::Center => "center",
+                ResizeMode::Cover => "aspectFill",
+                ResizeMode::Contain | ResizeMode::ScaleDown => "aspectFit",
+                ResizeMode::Stretch => "scaleToFill",
+                ResizeMode::Center => "center",
             };
             json!(["im", id, source.as_ref().map(|s| image_src(&s.uri)), mode])
+        }
+        MountItem::NativeProps {
+            id,
+            props: NativeProps::Video(video),
+        } => {
+            let fit = match video.resize_mode {
+                ResizeMode::Cover => "cover",
+                ResizeMode::Stretch => "fill",
+                _ => "contain",
+            };
+            json!(["vd", id, {
+                "src": video.source.as_deref().map(image_src),
+                "poster": video.poster.as_deref().map(image_src),
+                "autoplay": !video.paused,
+                "loop": video.repeat,
+                "muted": video.muted,
+                "volume": round(video.volume),
+                "rate": round(video.rate),
+                "controls": video.controls,
+                "fit": fit,
+            }])
         }
         MountItem::ScreenConfig { id, config } => json!(["scr", id, {
             "title": config.title.as_deref(),
@@ -157,8 +160,6 @@ pub fn item(item: &MountItem) -> Option<Value> {
     })
 }
 
-/// An input's configuration as the `<input>` / `<textarea>` components
-/// take it.
 fn input(config: &nsh_core::InputConfig) -> Value {
     use nsh_core::{KeyboardType as K, ReturnKeyType as R, TextAlign};
     let style = &config.style;
@@ -208,7 +209,6 @@ fn input(config: &nsh_core::InputConfig) -> Value {
     })
 }
 
-/// The kind a view is shown as.
 fn kind_name(kind: ViewKind) -> &'static str {
     match kind {
         ViewKind::Text => "text",
@@ -219,12 +219,11 @@ fn kind_name(kind: ViewKind) -> &'static str {
         ViewKind::Screen => "screen",
         ViewKind::Modal => "modal",
         ViewKind::Input => "input",
+        ViewKind::Video => "video",
         _ => "view",
     }
 }
 
-/// An image URI as the `<image>` component loads it: an app's own file
-/// (`asset:/x.png`) from the package's `assets/`, a URL as it is.
 fn image_src(uri: &str) -> String {
     match uri.strip_prefix("asset:/") {
         Some(path) => format!("/assets/{}", path.trim_start_matches('/')),
@@ -232,12 +231,11 @@ fn image_src(uri: &str) -> String {
     }
 }
 
-/// `v` to a hundredth: the render layer's pixels need no more.
 fn round(v: f32) -> f64 {
     (f64::from(v) * 100.0).round() / 100.0
 }
 
-/// A color as CSS (`rgba(…)`).
+/// Formats an NSH `Color` as CSS `rgb(...)` or `rgba(...)`.
 pub fn color(c: Color) -> String {
     let [r, g, b, a] = c.0.to_be_bytes();
     if a == 255 {
@@ -247,8 +245,7 @@ pub fn color(c: Color) -> String {
     }
 }
 
-/// A view's decoration as inline CSS: background, corners, borders,
-/// opacity, clipping, hiding.
+/// Encodes a `ViewStyle` as inline CSS declarations.
 pub fn css(style: &ViewStyle) -> String {
     let mut out = String::new();
     if style.background_color.0 & 0xff != 0 {
@@ -365,8 +362,24 @@ mod tests {
     }
 
     #[test]
-    fn image_sources() {
+    fn image_sources_and_video_props() {
         assert_eq!(image_src("asset:/img/a.png"), "/assets/img/a.png");
         assert_eq!(image_src("https://x.dev/a.png"), "https://x.dev/a.png");
+        let video = nsh_core::VideoProps {
+            source: Some("https://cdn.example.com/v.mp4".into()),
+            muted: true,
+            ..Default::default()
+        };
+        let op = item(&MountItem::NativeProps {
+            id: 9,
+            props: NativeProps::Video(Box::new(video)),
+        })
+        .unwrap();
+        assert_eq!(op[0], "vd");
+        assert_eq!(op[1], 9);
+        assert_eq!(op[2]["src"], "https://cdn.example.com/v.mp4");
+        assert_eq!(op[2]["autoplay"], true);
+        assert_eq!(op[2]["loop"], false);
+        assert_eq!(op[2]["muted"], true);
     }
 }

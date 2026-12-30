@@ -1,13 +1,8 @@
 // The tree of views the render layer draws, kept in the logic layer as
 // plain objects, and the `setData` paths that bring the render layer up to
-// date after each batch of operations (`crates/nsh-miniprogram/
-// src/encode.rs` lists them).
+// date after each batch of operations (`src/encode.rs` lists them).
 //
-// A node is `{ id, k, f, s, p, io, t, h, cs, im, c }`: its kind, frame
-// `[x, y, width, height]`, inline CSS, whether it takes presses (`p`) and
-// press in / out (`io`), its text, a scroll view's axis and content size,
-// an image, its drawing as a picture (`cv`, a PNG data URL), and its children in drawing order (the last on top). The page's
-// data is `{ root }`, the node of NSH's root view.
+// A node is `{ id, k, f, s, p, io, lp, t, h, cs, im, cv, vd, c }`.
 
 'use strict'
 
@@ -27,36 +22,37 @@ const STATE_PRESSED = 1
 const STATE_FOCUSED = 4
 
 function node(id, kind) {
-  return { id, k: kind, f: [0, 0, 0, 0], s: '', p: false, io: false, lp: false, t: null, h: false, cs: null, im: null, cv: null, c: [] }
+  return {
+    id,
+    k: kind,
+    f: [0, 0, 0, 0],
+    s: '',
+    p: false,
+    io: false,
+    lp: false,
+    t: null,
+    h: false,
+    cs: null,
+    im: null,
+    cv: null,
+    vd: null,
+    c: [],
+  }
 }
 
 class Tree {
   constructor() {
     this.root = node(ROOT_ID, 'view')
     this.nodes = new Map([[ROOT_ID, this.root]])
-    // Kept apart from the nodes, which `setData` copies whole.
     this.parents = new Map()
-    // What canvases draw (`cv`): drawn in the logic layer, never sent to
-    // the render layer, whose nodes only say they have one (`cv: true`).
     this.drawings = new Map()
-    /** The states the core tracks by view (`tailwind::state` bits), and
-     * the ones each view shows. */
     this.tracked = new Map()
     this.states = new Map()
-    /** Inputs' edits by the user (counts) and the text each shows. */
     this.edits = new Map()
     this.typed = new Map()
-    /** Scroll views' offsets, as last scrolled. */
     this.offsets = new Map()
-    // Canvases whose drawing changed in the last batch.
     this.redraw = new Set()
-    // A stack's screens, bottom to top. The stack's node shows only the
-    // first: each screen over it is the root of a page of its own
-    // (`pages`), which the Mini Program pushes with its navigation.
     this.screens = new Map()
-    // Modals (dialogs, sheets), wherever the app placed them: shown over
-    // the top page, as the native platforms show them in a window of
-    // their own, never inside the view that holds them.
     this.modals = []
   }
 
@@ -85,29 +81,19 @@ class Tree {
     return out
   }
 
-  /** The views over the app's content in the root (overlays, modals),
-   * which the top page shows. */
+  /** The views over the app's content in the root (overlays, modals). */
   overlays() {
     return this.root.c.slice(1).concat(this.modals)
   }
 
-  /**
-   * Applies one batch's operations; returns the `setData` object that
-   * updates the render layer (empty when nothing it shows changed).
-   */
+  /** Applies one batch's operations; returns the root page's `setData` diff. */
   apply(ops) {
     this.add(ops)
     return this.take().pages.get(ROOT_ID) || {}
   }
 
-  /**
-   * Applies one batch's operations, keeping what changed for `take`: the
-   * batches of a turn go to the render layer together, with paths
-   * computed once the tree is as the last one left it.
-   */
+  /** Applies one batch's operations, deferring path resolution until `take`. */
   add(ops) {
-    // Nodes whose children changed, and nodes whose own fields changed
-    // (field names by id).
     if (!this.changes) this.changes = { structure: new Set(), fields: new Map() }
     const { structure, fields } = this.changes
     const touch = (id, field) => {
@@ -182,8 +168,6 @@ class Tree {
           this.set(id, 'cs', [op[2], op[3]], touch)
           break
         case 'ts': {
-          // States the core tracks: the field reports presses (`tp`); the
-          // runtime reports an input's focus.
           this.tracked.set(id, op[2])
           this.set(id, 'tp', (op[2] & STATE_PRESSED) !== 0, touch)
           break
@@ -192,9 +176,6 @@ class Tree {
           this.set(id, 'in', op[2], touch)
           break
         case 'iv': {
-          // A value the app set before the user's latest edit is stale; one
-          // equal to what the field shows is not sent again (which would
-          // move the caret).
           const [, , text, count] = op
           if (count < (this.edits.get(id) || 0)) break
           if (this.typed.get(id) === text) break
@@ -209,7 +190,6 @@ class Tree {
           this.set(id, 'fo', op[2], touch)
           break
         case 'a':
-          // Animated properties, over the style's.
           this.set(id, 'a', op[2], touch)
           break
         case 'st':
@@ -224,13 +204,14 @@ class Tree {
           this.drawings.set(id, op[2])
           this.redraw.add(id)
           break
+        case 'vd':
+          this.set(id, 'vd', op[2], touch)
+          break
         case 'scr': {
           const screen = this.nodes.get(id)
           if (!screen) break
           const config = op[2]
           this.set(id, 'title', config.title || '', touch)
-          // The page's `header` slot, which the core lays out at its top:
-          // drawn in the screen, over its content.
           const header = config.header != null ? this.nodes.get(config.header) : null
           if (header && this.parents.get(header.id) !== id) {
             this.detach(header, structure)
@@ -249,8 +230,6 @@ class Tree {
     }
   }
 
-  /** View `id` is (or no longer is) in `state` (a bit): the new states
-   * to report, or null when the core does not track it or nothing changed. */
   state(id, state, on) {
     if (((this.tracked.get(id) || 0) & state) === 0) return null
     const old = this.states.get(id) || 0
@@ -260,7 +239,6 @@ class Tree {
     return now
   }
 
-  /** The user edited input `id` to `text`: returns the edit's count. */
   edited(id, text) {
     const count = (this.edits.get(id) || 0) + 1
     this.edits.set(id, count)
@@ -268,14 +246,10 @@ class Tree {
     return count
   }
 
-  /** Scroll view `id` was scrolled to `(x, y)` (by the user or the app). */
   scrolled(id, x, y) {
     this.offsets.set(id, [x, y])
   }
 
-  // A scroll view scrolls when its `scroll-top` / `scroll-left` change:
-  // an offset equal to the one set last, after the user scrolled away from
-  // it, is set a hair apart so it still changes.
   scrollTo(id, x, y, animated, touch) {
     const node = this.nodes.get(id)
     if (!node) return
@@ -285,8 +259,6 @@ class Tree {
     this.offsets.set(id, [x, y])
   }
 
-  /** Sets `field` of node `id` to `value` outside a batch (a canvas's
-   * picture), for the next `take`. */
   update(id, field, value) {
     if (!this.changes) this.changes = { structure: new Set(), fields: new Map() }
     const { fields } = this.changes
@@ -296,11 +268,12 @@ class Tree {
     })
   }
 
-  /** What changed since the last `take` (`paths`). */
   take() {
     const changes = this.changes
     this.changes = null
-    return changes ? this.paths(changes.structure, changes.fields) : { pages: new Map(), overlays: false, titles: new Map() }
+    return changes
+      ? this.paths(changes.structure, changes.fields)
+      : { pages: new Map(), overlays: false, titles: new Map() }
   }
 
   set(id, field, value, touch) {
@@ -336,15 +309,11 @@ class Tree {
     this.parents.delete(child.id)
   }
 
-  /** The data path of node `id` in its page (`root.c[2].c[0]`), or null
-   * when detached. */
   path(id) {
     const place = this.place(id)
     return place && place.path
   }
 
-  /** The page node `id` is drawn in (the root's: `ROOT_ID`, or a pushed
-   * screen's id) and its path there; null when detached. */
   place(id) {
     const steps = []
     let current = id
@@ -360,10 +329,12 @@ class Tree {
       steps.push(i)
       current = parentId
     }
-    return { page: current, path: 'root' + steps.reverse().map((i) => `.c[${i}]`).join('') }
+    return {
+      page: current,
+      path: 'root' + steps.reverse().map((i) => `.c[${i}]`).join(''),
+    }
   }
 
-  /** Whether an ancestor of `id` (or `id` itself, `self`) sends its children whole. */
   covered(id, structure, self) {
     const own = this.nodes.get(id)
     if (!self && own && own.k === 'modal') return false
@@ -371,7 +342,6 @@ class Tree {
     let current = self ? id : this.parents.get(id)
     while (current != null) {
       if (structure.has(current)) return true
-      // A page's root or a modal: what is above it is drawn elsewhere.
       if (this.isPage(current)) return false
       const n = this.nodes.get(current)
       if (n && n.k === 'modal') return false
@@ -380,26 +350,22 @@ class Tree {
     return false
   }
 
-  /**
-   * What changed as `setData` objects by page (`Map` of a page's root id:
-   * `ROOT_ID` or a pushed screen's), whether the overlays changed
-   * (`overlays`, which the top page shows), and the titles of screens
-   * that changed (`titles`).
-   */
   paths(structure, fields) {
     const pages = new Map()
     let overlays = false
     const titles = new Map()
     const put = (place, key, value) => {
-      // In a modal: the overlays go whole.
       if (place.page === MODALS) {
         overlays = true
         return
       }
       if (!pages.has(place.page)) pages.set(place.page, {})
       pages.get(place.page)[`${place.path}${key}`] = value
-      // Under the root's views but its first: an overlay.
-      if (place.page === ROOT_ID && /^root\.c\[(\d+)\]/.test(place.path) && !place.path.startsWith('root.c[0]')) {
+      if (
+        place.page === ROOT_ID &&
+        /^root\.c\[(\d+)\]/.test(place.path) &&
+        !place.path.startsWith('root.c[0]')
+      ) {
         overlays = true
       }
     }
@@ -412,8 +378,6 @@ class Tree {
     }
     for (const [id, names] of fields) {
       if (names.has('title')) titles.set(id, this.nodes.get(id).title)
-      // Sent with a parent's children (`covered`): the node object is the
-      // same one, already up to date.
       if (this.covered(id, structure, false)) continue
       const place = this.place(id)
       if (place == null) continue

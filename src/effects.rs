@@ -1,7 +1,5 @@
-//! What CSS says of a view beyond its box: shadows, gradients, filters, the
-//! backdrop's blur, transforms, blending, transitions and keyframes. After
-//! NSH's web backend (`nsh-platform-web`'s `encode.rs`), which draws the
-//! same styles in a browser; the Mini Program's render layer is one too.
+//! CSS encoding for shadows, gradients, filters, backdrop blur, transforms,
+//! blending, transitions, and keyframe animations.
 
 use std::fmt::Write as _;
 
@@ -13,8 +11,6 @@ use nsh_core::{
 
 use crate::encode::color;
 
-/// Appends the CSS of `s`'s effects, transform, blending, transition and
-/// keyframes to `css`.
 pub(crate) fn write(css: &mut String, s: &ViewStyle) {
     if let Some(effects) = &s.effects {
         let shadows: Vec<String> = effects
@@ -67,7 +63,6 @@ pub(crate) fn write(css: &mut String, s: &ViewStyle) {
         let _ = write!(css, "mix-blend-mode:{blend};");
     }
     if let Some(t) = &s.transition {
-        // Style changes arrive as setData: the render layer animates them.
         let p = t.properties;
         let mut props = Vec::new();
         if p.has(TransitionProps::COLORS) {
@@ -95,7 +90,6 @@ pub(crate) fn write(css: &mut String, s: &ViewStyle) {
         );
     }
     if let Some(a) = &s.animation {
-        // `@keyframes` in the component's style (`nsh-node/index.wxss`).
         let name = match a.keyframes {
             Keyframes::Spin => "nsh-spin",
             Keyframes::Ping => "nsh-ping",
@@ -115,8 +109,6 @@ pub(crate) fn write(css: &mut String, s: &ViewStyle) {
     }
 }
 
-/// The CSS transform functions of `t` (`value(i)` overrides entry `i`:
-/// an animated one).
 pub(crate) fn transform(t: &Transform, value: impl Fn(usize) -> Option<f32>) -> String {
     let mut out = String::new();
     for (i, op) in t.ops().iter().enumerate() {
@@ -147,8 +139,6 @@ fn origin(o: DefiniteLength) -> String {
     }
 }
 
-/// The CSS of `g`: the stops the core resolves, or, with lengths, the
-/// stops as written (which only the box resolves).
 fn gradient(g: &Gradient) -> String {
     let stops: Vec<String> = if g.has_lengths() {
         g.stops
@@ -178,20 +168,30 @@ fn gradient(g: &Gradient) -> String {
             if bottom { "bottom" } else { "top" },
             if right { "right" } else { "left" }
         ),
-        GradientKind::Radial { circle, size, x, y } => {
-            let size = match size {
-                GradientSize::ClosestSide => "closest-side",
-                GradientSize::ClosestCorner => "closest-corner",
-                GradientSize::FarthestSide => "farthest-side",
-                GradientSize::FarthestCorner => "farthest-corner",
-            };
-            format!(
-                "{repeating}radial-gradient({} {size} at {}% {}%, {stops})",
-                if circle { "circle" } else { "ellipse" },
+        GradientKind::Radial { circle, size, x, y } => match size {
+            GradientSize::Radii { x: rx, y: ry } => format!(
+                "{repeating}radial-gradient({} {} at {}% {}%, {stops})",
+                origin(rx),
+                origin(ry),
                 x.0 * 100.0,
                 y.0 * 100.0
-            )
-        }
+            ),
+            keyword => {
+                let size_name = match keyword {
+                    GradientSize::ClosestSide => "closest-side",
+                    GradientSize::ClosestCorner => "closest-corner",
+                    GradientSize::FarthestSide => "farthest-side",
+                    GradientSize::FarthestCorner => "farthest-corner",
+                    GradientSize::Radii { .. } => unreachable!(),
+                };
+                format!(
+                    "{repeating}radial-gradient({} {size_name} at {}% {}%, {stops})",
+                    if circle { "circle" } else { "ellipse" },
+                    x.0 * 100.0,
+                    y.0 * 100.0
+                )
+            }
+        },
         GradientKind::Conic { from, x, y } => format!(
             "{repeating}conic-gradient(from {}deg at {}% {}%, {stops})",
             degrees(from),
@@ -201,7 +201,6 @@ fn gradient(g: &Gradient) -> String {
     }
 }
 
-/// Degrees rounded to 1e-4, so whole degrees stay whole.
 fn degrees(a: Radians) -> f32 {
     (a.to_degrees() * 1e4).round() / 1e4
 }
@@ -241,7 +240,6 @@ fn bezier(e: [f32; 4]) -> String {
     format!("cubic-bezier({},{},{},{})", e[0], e[1], e[2], e[3])
 }
 
-/// `FooBar` (a `Debug` name) as `foo-bar`.
 fn kebab(name: &str) -> String {
     let mut out = String::new();
     for (i, c) in name.chars().enumerate() {
